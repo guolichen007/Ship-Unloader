@@ -7,6 +7,41 @@ import numpy as np
 
 
 GEOMETRY_CONTRACT = "ship_perception.selected_review_geometry.1"
+MAX_ALLOWED_SAME_VESSEL_OVERLAP_FRACTION = 0.5
+
+
+def _cross(first, second):
+    return first[..., 0] * second[..., 1] - first[..., 1] * second[..., 0]
+
+
+def _area(polygon):
+    shifted = polygon - polygon[0]
+    return float(abs(_cross(shifted, np.roll(shifted, -1, axis=0)).sum()) / 2)
+
+
+def overlap_fraction_of_smaller(first, second):
+    """Intersect validated convex outlines and measure the obscured smaller opening."""
+    origin = first[0]
+    outline, boundary = first - origin, second - origin
+    smaller = min(_area(outline), _area(boundary))
+    orientation = np.sign(_cross(boundary[1] - boundary[0], boundary[2] - boundary[1]))
+    for start, end in zip(boundary, np.roll(boundary, -1, axis=0)):
+        if len(outline) < 3:
+            return 0.0
+        distances = orientation * _cross(end - start, outline - start)
+        clipped = []
+        for index, point in enumerate(outline):
+            previous = outline[index - 1]
+            before, after = distances[index - 1], distances[index]
+            if (before >= 0) != (after >= 0):
+                clipped.append(previous + (point - previous) * (before / (before - after)))
+            if after >= 0:
+                clipped.append(point)
+        outline = np.asarray(clipped)
+    if len(outline) < 3:
+        return 0.0
+    ratio = min(1.0, _area(outline) / smaller)
+    return ratio if ratio > 128 * np.finfo(float).eps else 0.0
 
 
 @dataclass(frozen=True)

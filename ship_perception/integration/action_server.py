@@ -228,8 +228,9 @@ class CabinActionNode(Node):
             audit_id=audit_id, control_eligible=False, steel_certified=False,
             material_certified=False, backend_review_contract=self.review_contract,
             recognition_task_id=goal.recognition_task_id, scan_task_id=goal.scan_task_id,
-            map_id=goal.map_id, frame_id=goal.map_header.frame_id,
+            map_id=goal.map_id, ship_name=goal.ship_name, frame_id=goal.map_header.frame_id,
             stamp=[goal.map_header.stamp.sec, goal.map_header.stamp.nanosec],
+            queue_wait_seconds=monotonic() - job.accepted_at,
         )
         code, message, cabins = 0, "", []
         try:
@@ -239,6 +240,7 @@ class CabinActionNode(Node):
             if not recognized:
                 raise RecognitionFailure(4, "NO_CABIN_OPENINGS")
             job.report("packaging", len(recognized), "Encoding cabin corners and material XYZ.")
+            packing_started = monotonic()
             audits = {row["cabin_id"]: row["material"] for row in audit.get("cabins", [])}
             for index, cabin in enumerate(recognized, 1):
                 if cabin.corners.shape != (4, 3) or not np.isfinite(cabin.corners).all():
@@ -248,13 +250,17 @@ class CabinActionNode(Node):
                     cabin_id=index, corners=[Point(x=float(x), y=float(y), z=float(z))
                                              for x, y, z in cabin.corners], material_cloud=cloud,
                 ))
+            audit["packaging_seconds"] = monotonic() - packing_started
             message = (
                 "REVIEW_REQUIRED READY_FOR_HUMAN_REVIEW control_eligible=false "
                 "input_sha256={} source_sha256={} config_sha256={} "
+                "producer_git_sha={} runtime_source_sha256={} "
                 "z_estimated_count={} material_unverified_count={}"
             ).format(audit.get("input_wire_sha256", "unavailable"),
                      audit.get("producer_git_sha", "unavailable"),
                      audit.get("handoff_config_sha256", "unavailable"),
+                     audit.get("producer_git_sha", "unavailable"),
+                     audit.get("runtime_source_sha256", "unavailable"),
                      audit.get("z_estimated_count", len(cabins) * 4),
                      audit.get("material_unverified_count", len(cabins)))
         except RecognitionFailure as error:
@@ -268,6 +274,7 @@ class CabinActionNode(Node):
         audit.update(error_code=code, message=message, cabin_count=len(cabins), wire_success=code == 0,
                      process_peak_rss_bytes=peak_rss_bytes(),
                      elapsed_seconds=monotonic() - job.accepted_at)
+        audit_started = monotonic()
         temporary = self.audit_dir / (audit_id + ".tmp")
         index_temp = self.audit_dir / (audit_id + ".npz.tmp")
         try:
@@ -281,6 +288,8 @@ class CabinActionNode(Node):
                 index_temp.replace(index_archive)
                 audit["material_index_archive"] = index_archive.name
                 audit["material_index_space"] = "FINITE_FRAME_ROW_ZERO_BASED"
+            audit["index_archive_seconds"] = monotonic() - audit_started
+            audit["server_pre_result_seconds"] = monotonic() - job.accepted_at
             with temporary.open("x", encoding="utf-8") as stream:
                 json.dump(audit, stream, allow_nan=False, indent=2)
                 stream.write("\n")

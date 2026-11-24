@@ -101,6 +101,7 @@ def test_simulated_backend_fifo_22mb_xyz_and_explicit_abort(monkeypatch, tmp_pat
     class Handle:
         def __init__(self, task):
             self.request = Message(recognition_task_id=task, scan_task_id="scan", map_id="same-pcd",
+                                   ship_name="fixture",
                                    map_header=Message(frame_id="map", stamp=Message(sec=1, nanosec=2)))
             self.aborted = False
 

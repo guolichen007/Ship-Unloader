@@ -99,6 +99,57 @@ def test_review_polygon_hard_rejects_crossed_adopted_geometry():
         selected_geometry_for_review(dict(geometry=native, review_geometry=layer))
 
 
+@pytest.mark.parametrize("shift,state", [
+    (0, "DUPLICATE_CABIN_OUTLINE"),
+    (2, "AMBIGUOUS_CABIN_OVERLAP"),
+    (8, "NO_POSITIVE_AREA_OVERLAP"),
+    (8 - 1e-13, "NO_POSITIVE_AREA_OVERLAP"),
+    (7, "LIMITED_OVERLAP_EXCLUDED"),
+])
+def test_review_handoff_guards_same_vessel_overlap(tmp_path, shift, state):
+    x, y = np.meshgrid(np.arange(-2., 18., .2), np.arange(-2., 8., .2))
+    points = np.c_[x.ravel(), y.ravel(), np.full(x.size, -5.)]
+    cells = []
+    for identity, outline in zip(("c0", "c1"), (POLYGON, POLYGON + [shift, 0])):
+        cells.append(dict(vessel_id="v1", cell_id=identity, identity_state="SUPPORTED",
+                          strict_rectangle_state="FEASIBLE", adjacent_separator_family_ids=["sep"],
+                          geometry=dict(boundary_xy=outline.tolist(),
+                                        corners_xyz=[[x, y, None] for x, y in outline])))
+    payload = {"_ownership_indexes": {"v1": np.arange(len(points))},
+               "geometry_only": {"selected_opening_cells": cells},
+               "pipeline_health": {"isolated_failures": []}}
+    run = CabinRecognizer(tmp_path, tmp_path / "berth", [-1., 0.], save_material_indexes=True)
+    audit = {"vessel_id": "v1"}
+    args = (SimpleNamespace(xyz=points), payload, cells, np.array([-1., 0.]),
+            np.array([0., -1.]), 5., audit)
+    if shift <= 2:
+        with pytest.raises(RecognitionFailure, match=state + r" \[c0 / c1\]") as error:
+            run._handoff(*args)
+        assert error.value.code == 9
+        assert all("material" not in row for row in audit["cabins"])
+    else:
+        assert len(run._handoff(*args)) == 2
+        first, second = audit["_material_indexes"]["cell_1_output"], audit["_material_indexes"]["cell_2_output"]
+        assert not np.intersect1d(first, second).size
+    relation, = audit["same_vessel_geometry_relations"]
+    assert relation["state"] == state
+    assert relation["shared_separator_family_ids"] == ["sep"]
+
+
+@pytest.mark.parametrize("point,expected", [
+    ((-1., 2., -5.), "NO_VISIBLE_RETURNS"),
+    ((.1, 2., -5.), "ALL_RETURNS_IN_RIM_GUARD"),
+    ((7.5, 2., -5.), "ALL_INTERIOR_RETURNS_SHARED"),
+])
+def test_empty_candidate_explains_exclusions(point, expected):
+    config, _ = resolve_config()
+    first, _ = segment_material(np.array([point]), np.array([0]), [POLYGON, POLYGON + [7., 0.]],
+                                config, MaterialProfile(), review=True)
+    assert first.audit["surface_state"] == expected
+    assert first.audit["empty_hold_state"] == "EMPTY_HOLD_UNDETERMINED"
+    assert not first.output_indexes.size
+
+
 def test_legacy_outlier_cannot_seed_a_flat_display_height():
     x, y = np.meshgrid(np.arange(-2., 10., 0.2), np.arange(-2., 8., 0.2))
     xyz = np.column_stack((x.ravel(), y.ravel(), np.full(x.size, -9.5)))

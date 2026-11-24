@@ -178,6 +178,7 @@ def reference_heights(xyz, spatial, vessel_ids, polygon, neighbors, selected_z, 
         rows.append(dict(xy=xy.tolist(), z_m=float(z[i]), z_role=role,
                          z_source=own.get("z_source") if role == "DIRECT_SAME_GEOMETRY" else source,
                          z_quality="DISPLAY_REFERENCE", uncertainty_m=float(uncertainty),
+                         uncertainty_semantic="DISPLAY_GEOMETRY_HEURISTIC",
                          extrapolation_distance_m=float(distance[i]), raw_ids=ids_here.tolist()))
     summary["corners"] = rows
     return z, summary

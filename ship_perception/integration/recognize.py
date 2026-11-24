@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 import hashlib
+from itertools import combinations
 import json
 from pathlib import Path
 import stat
@@ -18,7 +19,10 @@ from ship_perception.perception.runtime_metrics import peak_rss_bytes
 from ship_perception.r1_static.run import resolve_config
 
 from .material import MaterialProfile, segment_material
-from .review_geometry import GEOMETRY_CONTRACT, polygon_sha256, selected_geometry_for_review
+from .review_geometry import (
+    GEOMETRY_CONTRACT, MAX_ALLOWED_SAME_VESSEL_OVERLAP_FRACTION, overlap_fraction_of_smaller,
+    polygon_sha256, selected_geometry_for_review,
+)
 from .review_height import reference_heights
 
 
@@ -134,8 +138,12 @@ class CabinRecognizer:
         audit["material_profile"] = vars(self.profile)
         audit["material_validation_id"] = self.material_validation_id
         progress("loading", 0, reference_message)
-        frame = _load_current(goal, self.map_root, self.max_pcd_bytes,
-                              self.config["geometry"]["max_input_points"], audit)
+        started = perf_counter()
+        try:
+            frame = _load_current(goal, self.map_root, self.max_pcd_bytes,
+                                  self.config["geometry"]["max_input_points"], audit)
+        finally:
+            audit["pcd_load_seconds"] = perf_counter() - started
         try:
             reference = load_berth_reference(self.berth_path, header.frame_id)
             if not reference.get("enabled"):
@@ -151,6 +159,7 @@ class CabinRecognizer:
             audit["berth_error"] = str(error) if isinstance(error, ValueError) else type(error).__name__
             raise RecognitionFailure(3, "SURVEYED_BERTH_AND_BOW_UNAVAILABLE") from error
         audit["berth_reference_sha256"] = reference["reference_sha256"]
+        audit["berth_reference_provenance"] = reference.get("provenance")
         audit["bow_map_xy"] = bow.tolist()
         audit["outward_map_xy"] = outward.tolist()
 
@@ -169,6 +178,7 @@ class CabinRecognizer:
                      producer_git_sha=payload["producer_git_sha"],
                      recognition_config_sha256=payload["config_hash"],
                      vessel_id=vessel_id, selection_status=selection["status"],
+                     vessel_selection_measurements=selection.get("measurements", []),
                      precision_state=health["precision_state"],
                      recognition_failures=health["isolated_failures"])
         if vessel_id is None:
@@ -192,7 +202,8 @@ class CabinRecognizer:
                                material_profile=vars(self.profile), physical_config_sha256=self.config_sha,
                                berth_reference_sha256=audit.get("berth_reference_sha256"),
                                bow=bow.tolist(), outward=outward.tolist(),
-                               physical_order_tolerance_deg=angle)
+                               physical_order_tolerance_deg=angle,
+                               same_vessel_overlap_fraction_limit=MAX_ALLOWED_SAME_VESSEL_OVERLAP_FRACTION)
         audit["handoff_config_sha256"] = hashlib.sha256(
             json.dumps(config_snapshot, sort_keys=True).encode("utf-8")).hexdigest()
         strict_by_id = {
@@ -204,7 +215,8 @@ class CabinRecognizer:
         for cell in cells:
             row = dict(cell_id=cell["cell_id"], identity_state=cell["identity_state"],
                        geometry_state=cell["strict_rectangle_state"], control_eligible=False,
-                       steel_certified=False)
+                       steel_certified=False,
+                       separator_family_ids=cell.get("adjacent_separator_family_ids", []))
             rows.append(row)
             try:
                 if cell["cell_id"] in seen or cell["vessel_id"] != audit["vessel_id"]:
@@ -233,6 +245,28 @@ class CabinRecognizer:
         if not polygons or any(row.get("geometry_error") for row in rows):
             raise RecognitionFailure(4, "CABIN_GEOMETRY_UNRESOLVED")
 
+        audit["same_vessel_geometry_relations"] = []
+        conflicts = []
+        for (first_row, first, _), (second_row, second, _) in combinations(selected_rows, 2):
+            first_xy, second_xy = first[:, :2], second[:, :2]
+            fraction = overlap_fraction_of_smaller(first_xy, second_xy)
+            if np.array_equal(first_xy, second_xy):
+                state = "DUPLICATE_CABIN_OUTLINE"
+            elif fraction >= MAX_ALLOWED_SAME_VESSEL_OVERLAP_FRACTION:
+                state = "AMBIGUOUS_CABIN_OVERLAP"
+            else:
+                state = "LIMITED_OVERLAP_EXCLUDED" if fraction else "NO_POSITIVE_AREA_OVERLAP"
+            pair = [first_row["cell_id"], second_row["cell_id"]]
+            audit["same_vessel_geometry_relations"].append(dict(
+                cell_ids=pair, state=state, fraction_of_smaller=fraction,
+                shared_separator_family_ids=sorted(
+                    set(first_row["separator_family_ids"]).intersection(second_row["separator_family_ids"])),
+            ))
+            if state in ("DUPLICATE_CABIN_OUTLINE", "AMBIGUOUS_CABIN_OVERLAP"):
+                conflicts.append("{} [{} / {}]".format(state, *pair))
+        if conflicts:
+            raise RecognitionFailure(9, "; ".join(conflicts))
+
         owned = payload["_ownership_indexes"]
         vessel = audit["vessel_id"]
         vessel_indexes = np.unique(owned.get(vessel, []))
@@ -242,7 +276,10 @@ class CabinRecognizer:
         for foreign_id, indexes in owned.items():
             if foreign_id == vessel:
                 continue
-            shared = frame.xyz[np.intersect1d(vessel_indexes, indexes), :2]
+            shared_ids = np.intersect1d(vessel_indexes, indexes)
+            if not len(shared_ids):
+                continue
+            shared = frame.xyz[shared_ids.astype(np.intp), :2]
             if any((signed_clearance(shared, polygon).min(1) >= 0).any() for polygon in polygons):
                 raise RecognitionFailure(3, "CROSS_VESSEL_RAW_OWNERSHIP")
         for other in payload["geometry_only"]["selected_opening_cells"]:
@@ -287,6 +324,7 @@ class CabinRecognizer:
         cabins = []
         for cabin_id, (corners, indexes, row) in enumerate(handoff, 1):
             row["cabin_id"] = cabin_id
+            row["ordered_corners_xyz"] = corners.tolist()
             cabins.append(Cabin(corners, frame.xyz[indexes]))
         audit.update(review_state="READY_FOR_HUMAN_REVIEW",
                      z_estimated_count=sum(

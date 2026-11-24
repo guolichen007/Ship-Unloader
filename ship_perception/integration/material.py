@@ -141,6 +141,8 @@ def segment_material(xyz, vessel_indexes, polygons, config, profile, *, review=F
                 _, first = np.unique(voxels, axis=0, return_index=True)
                 output = np.sort(candidate[first])
         export_state = "MATERIAL_SURFACE_CANDIDATE" if len(output) else "NO_VISIBLE_RETURNS"
+        if review and len(inside) and not len(ids):
+            export_state = "ALL_RETURNS_IN_RIM_GUARD" if not len(guarded) else "ALL_INTERIOR_RETURNS_SHARED"
         if review and not len(output) and len(ids):
             export_state = "INTERIOR_SURFACE_CANDIDATE" if len(candidate) else "INTERIOR_ROI_UNVERIFIED"
             if not len(candidate):
