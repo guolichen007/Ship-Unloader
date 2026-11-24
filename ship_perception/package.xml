@@ -9,6 +9,8 @@
   <buildtool_depend>ament_cmake_python</buildtool_depend>
   <depend>eigen</depend>
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>crane_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
@@ -18,5 +20,6 @@
   <exec_depend>launch_ros</exec_depend>
   <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>std_msgs</test_depend>
+  <test_depend>sensor_msgs_py</test_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

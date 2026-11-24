@@ -1,0 +1,1 @@
+"""CraneBackend cabin recognition integration."""

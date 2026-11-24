@@ -64,6 +64,7 @@ scripts\run_review.bat "D:\pcd\input.pcd" "D:\pcd\output" --mode full
 
 ## 文档与开发
 
+- [CraneBackend ROS 2 Action 联调](docs/CraneBackend_ROS2接口联调.md)
 - [文档索引](docs/README.md)
 - [部署与使用](docs/部署与使用.md)
 - [算法原理](docs/算法原理.md)
