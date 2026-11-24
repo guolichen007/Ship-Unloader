@@ -52,4 +52,6 @@ Goal 指定已落盘的只读 PCD，支持 ASCII、binary 和 binary_compressed�
 
 在 source 同一版本的真实消息包后，从安装环境运行 `python -m pytest ship_perception/tests/test_cabin_action_ros.py -q`。测试使用生成的消息和实际 ROS Action Client，检查队列、重复 ID、失败回传及 19 舱 × 10 万点的传输和标准解码。缺少 ROS 或共享消息包时该测试跳过。分割及适配测试可离线运行 `python -m pytest ship_perception/tests/test_cabin_integration.py -q`。
 
+只有文档协议时，在 Humble 的构建环境中激活安装了 `requirements-ros.txt` 和 `pytest` 的 Python 环境，再运行 `bash scripts/test_cabin_action_sim.sh`。脚本在临时工作空间生成模拟 `crane_msgs`，编译并启动安装入口，由另一进程验证失败回执，再执行大消息测试。普通 Python 环境可运行 `python -m pytest ship_perception/tests/test_cabin_action_simulation.py -q`。该测试模拟后端回调并逐点读回 22.8 MB 的 XYZ 数据。
+
 目标主机需从两个独立工作空间启动识别服务与实际 CraneBackend，用固定 PCD 核对接收的 ID、frame、物理角点顺序、逐舱点云和失败状态。以真实标注核查物料纯度与召回，覆盖空舱、平货面、高货面、岸边污染、相邻舱及遮挡，并在目标 RMW 记录 22.8 MB 级结果的传输和峰值内存。

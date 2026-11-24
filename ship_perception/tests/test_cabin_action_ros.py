@@ -1,34 +1,30 @@
 """Wire test. Requires actual rclpy and the shared, generated crane_msgs package."""
 
-from threading import Event
+from multiprocessing import get_context
+from queue import Empty
 from time import monotonic
 
 import numpy as np
 import pytest
 
 
-def test_real_ros_action_fifo_failure_and_large_xyz(tmp_path):
-    rclpy = pytest.importorskip("rclpy")
-    pytest.importorskip("crane_msgs.action")
-    pytest.importorskip("sensor_msgs_py.point_cloud2")
-    from action_msgs.msg import GoalStatus
-    from crane_msgs.action import RecognizeCabins
-    from rclpy.action import ActionClient
-    from rclpy.executors import SingleThreadedExecutor
-    from rclpy.parameter import Parameter
-    from sensor_msgs_py.point_cloud2 import read_points_numpy
-    from ship_perception.integration.action_server import ACTION_NAME, CabinActionNode, pointcloud2
-    from ship_perception.integration.recognize import Cabin, RecognitionFailure
-    from std_msgs.msg import Header
-
+def _sample():
     xyz = (np.arange(300000, dtype=np.float32).reshape(-1, 3) - 50000) / 100
     corners = np.array([[0., 0., 2.], [4., 0., 2.], [4., 3., 2.], [0., 3., 2.]])
-    started = Event()
-    release = Event()
-    seen = []
+    return xyz, corners
+
+
+def _serve_fixture(audit_dir, started, release, stopping, seen):
+    import rclpy
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.parameter import Parameter
+    from ship_perception.integration.action_server import CabinActionNode
+    from ship_perception.integration.recognize import Cabin, RecognitionFailure
+
+    xyz, corners = _sample()
 
     def synthetic_recognition(goal, progress, audit):
-        seen.append(goal.recognition_task_id)
+        seen.put(goal.recognition_task_id)
         if goal.recognition_task_id == "large":
             progress("openings", 0, "Synthetic test fixture.")
             started.set()
@@ -39,14 +35,46 @@ def test_real_ros_action_fifo_failure_and_large_xyz(tmp_path):
 
     rclpy.init(args=[])
     executor = SingleThreadedExecutor()
-    server = client_node = None
+    server = None
     try:
         server = CabinActionNode(
             synthetic_recognition,
-            parameter_overrides=[Parameter("audit_directory", value=str(tmp_path))],
+            parameter_overrides=[Parameter("audit_directory", value=audit_dir)],
         )
-        client_node = rclpy.create_node("cabin_test_client")
         executor.add_node(server)
+        while not stopping.is_set():
+            executor.spin_once(timeout_sec=0.1)
+    finally:
+        executor.shutdown()
+        if server is not None:
+            server.close()
+        rclpy.try_shutdown()
+
+
+def test_real_ros_action_fifo_failure_and_large_xyz(tmp_path):
+    rclpy = pytest.importorskip("rclpy")
+    pytest.importorskip("crane_msgs.action")
+    pytest.importorskip("sensor_msgs_py.point_cloud2")
+    from action_msgs.msg import GoalStatus
+    from crane_msgs.action import RecognizeCabins
+    from rclpy.action import ActionClient
+    from rclpy.executors import SingleThreadedExecutor
+    from sensor_msgs_py.point_cloud2 import read_points_numpy
+    from ship_perception.integration.action_server import ACTION_NAME, pointcloud2
+    from std_msgs.msg import Header
+
+    context = get_context("spawn")
+    started, release, stopping = context.Event(), context.Event(), context.Event()
+    seen = context.Queue()
+    server = context.Process(target=_serve_fixture, args=(str(tmp_path), started, release, stopping, seen))
+    server.start()
+
+    xyz, corners = _sample()
+    rclpy.init(args=[])
+    executor = SingleThreadedExecutor()
+    client_node = None
+    try:
+        client_node = rclpy.create_node("cabin_test_client")
         executor.add_node(client_node)
         client = ActionClient(client_node, RecognizeCabins, ACTION_NAME)
 
@@ -89,10 +117,12 @@ def test_real_ros_action_fifo_failure_and_large_xyz(tmp_path):
         while (second_id, "queued") not in feedback and monotonic() < deadline:
             executor.spin_once(timeout_sec=0.1)
         assert (second_id, "queued") in feedback
-        assert seen == ["large"]
+        assert seen.get(timeout=5) == "large"
+        with pytest.raises(Empty):
+            seen.get_nowait()
         release.set()
         first_reply, second_reply = finish(first_result), finish(result2)
-        assert seen == ["large", "missing_z"]
+        assert seen.get(timeout=5) == "missing_z"
         assert first_reply.status == GoalStatus.STATUS_SUCCEEDED
         result = first_reply.result
         assert result.success and result.cabin_count == len(result.cabins) == 19
@@ -124,9 +154,14 @@ def test_real_ros_action_fifo_failure_and_large_xyz(tmp_path):
             pointcloud2(header, np.array([[0., 0., 1e60]]))
     finally:
         release.set()
+        stopping.set()
         executor.shutdown()
-        if server is not None:
-            server.close()
         if client_node is not None:
             client_node.destroy_node()
         rclpy.try_shutdown()
+        server.join(timeout=10)
+        if server.is_alive():
+            server.terminate()
+            server.join(timeout=5)
+        seen.close()
+    assert server.exitcode == 0
