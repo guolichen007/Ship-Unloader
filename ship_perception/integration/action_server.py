@@ -27,9 +27,12 @@ from sensor_msgs.msg import PointCloud2, PointField
 
 from .material import MaterialProfile
 from .recognize import CabinRecognizer, RecognitionFailure
+from ship_perception.perception.runtime_metrics import peak_rss_bytes
 
 
 ACTION_NAME = "/ship_recognition/recognize_cabins"
+REVIEW_CONTRACT = "READY_FOR_HUMAN_REVIEW"
+WIRE_XYZ_MAX_ROUNDING_M = 0.01
 
 
 def validate_message_contract():
@@ -64,13 +67,19 @@ def validate_message_contract():
             raise RuntimeError("CRANE_MSGS_CONTRACT_MISMATCH: {}".format(message_type.__name__))
 
 
-def pointcloud2(header, xyz):
+def pointcloud2(header, xyz, *, audit=None):
     with np.errstate(over="ignore", invalid="ignore"):
         points = np.asarray(xyz, dtype="<f4", order="C")
     if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
         raise ValueError("MATERIAL_XYZ_MUST_BE_FINITE_FLOAT32")
     if points.nbytes > 0xFFFFFFFF:
         raise ValueError("POINTCLOUD2_ROW_TOO_LARGE")
+    rounding = float(np.max(abs(points - xyz))) if len(points) else 0.0
+    if rounding > WIRE_XYZ_MAX_ROUNDING_M:
+        raise RecognitionFailure(8, "POINTCLOUD2_XYZ_PRECISION_LOSS")
+    if audit is not None:
+        audit["float32_xyz_max_component_rounding_m"] = rounding
+        audit["pointcloud2_data_bytes"] = points.nbytes
     return PointCloud2(
         header=header, height=1, width=len(points),
         fields=[PointField(name=name, offset=offset, datatype=PointField.FLOAT32, count=1)
@@ -118,6 +127,9 @@ class CabinActionNode(Node):
         self.max_pending = param("max_pending_goals", 32)
         if self.max_pending < 1:
             raise ValueError("MAX_PENDING_GOALS_MUST_BE_POSITIVE")
+        self.review_contract = param("review_contract", "")
+        if self.review_contract not in ("", REVIEW_CONTRACT):
+            raise ValueError("UNKNOWN_BACKEND_REVIEW_CONTRACT")
 
         if recognizer is None:
             map_root = param("map_root", "")
@@ -129,7 +141,7 @@ class CabinActionNode(Node):
                 MaterialProfile(param("rim_margin_m", 0.30), param("material_voxel_m", 0.05),
                                 param("min_interior_coverage", 0.55)),
                 param("material_validation_id", ""), param("max_pcd_bytes", 1024 ** 3),
-                param("save_material_indexes", False),
+                param("save_material_indexes", True),
             )
         self.recognizer = recognizer
         self.jobs = deque()
@@ -212,27 +224,49 @@ class CabinActionNode(Node):
         goal = job.handle.request
         audit_id = uuid4().hex
         audit = dict(
+            audit_schema="ship_perception.cabin_review_handoff.1",
+            audit_id=audit_id, control_eligible=False, steel_certified=False,
+            material_certified=False, backend_review_contract=self.review_contract,
             recognition_task_id=goal.recognition_task_id, scan_task_id=goal.scan_task_id,
             map_id=goal.map_id, frame_id=goal.map_header.frame_id,
             stamp=[goal.map_header.stamp.sec, goal.map_header.stamp.nanosec],
         )
-        code, message, cabins = 0, "Cabin and material review results ready.", []
+        code, message, cabins = 0, "", []
         try:
             recognized = self.recognizer(goal, job.report, audit)
+            if not self.review_contract:
+                raise RecognitionFailure(7, "BACKEND_REVIEW_CONTRACT_UNCONFIRMED")
+            if not recognized:
+                raise RecognitionFailure(4, "NO_CABIN_OPENINGS")
             job.report("packaging", len(recognized), "Encoding cabin corners and material XYZ.")
-            cabins = [
-                CabinOpening(cabin_id=index, corners=[Point(x=float(x), y=float(y), z=float(z))
-                                                     for x, y, z in cabin.corners],
-                             material_cloud=pointcloud2(goal.map_header, cabin.material_xyz))
-                for index, cabin in enumerate(recognized, 1)
-            ]
+            audits = {row["cabin_id"]: row["material"] for row in audit.get("cabins", [])}
+            for index, cabin in enumerate(recognized, 1):
+                if cabin.corners.shape != (4, 3) or not np.isfinite(cabin.corners).all():
+                    raise RecognitionFailure(8, "INVALID_WIRE_CORNERS")
+                cloud = pointcloud2(goal.map_header, cabin.material_xyz, audit=audits.get(index))
+                cabins.append(CabinOpening(
+                    cabin_id=index, corners=[Point(x=float(x), y=float(y), z=float(z))
+                                             for x, y, z in cabin.corners], material_cloud=cloud,
+                ))
+            message = (
+                "REVIEW_REQUIRED READY_FOR_HUMAN_REVIEW control_eligible=false "
+                "input_sha256={} source_sha256={} config_sha256={} "
+                "z_estimated_count={} material_unverified_count={}"
+            ).format(audit.get("input_wire_sha256", "unavailable"),
+                     audit.get("producer_git_sha", "unavailable"),
+                     audit.get("handoff_config_sha256", "unavailable"),
+                     audit.get("z_estimated_count", len(cabins) * 4),
+                     audit.get("material_unverified_count", len(cabins)))
         except RecognitionFailure as error:
             code, message = error.code, str(error)
         except Exception as error:
             code, message = 255, "INTEGRATION_EXCEPTION ({})".format(type(error).__name__)
+        if code:
+            cabins = []
         if audit.get("history_reference") == "IGNORED":
             message += " History reference unused; current PCD only."
-        audit.update(error_code=code, message=message, cabin_count=len(cabins),
+        audit.update(error_code=code, message=message, cabin_count=len(cabins), wire_success=code == 0,
+                     process_peak_rss_bytes=peak_rss_bytes(),
                      elapsed_seconds=monotonic() - job.accepted_at)
         temporary = self.audit_dir / (audit_id + ".tmp")
         index_temp = self.audit_dir / (audit_id + ".npz.tmp")

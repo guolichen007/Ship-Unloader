@@ -39,7 +39,8 @@ def _serve_fixture(audit_dir, started, release, stopping, seen):
     try:
         server = CabinActionNode(
             synthetic_recognition,
-            parameter_overrides=[Parameter("audit_directory", value=audit_dir)],
+            parameter_overrides=[Parameter("audit_directory", value=audit_dir),
+                                 Parameter("review_contract", value="READY_FOR_HUMAN_REVIEW")],
         )
         executor.add_node(server)
         while not stopping.is_set():
@@ -126,6 +127,7 @@ def test_real_ros_action_fifo_failure_and_large_xyz(tmp_path):
         assert first_reply.status == GoalStatus.STATUS_SUCCEEDED
         result = first_reply.result
         assert result.success and result.cabin_count == len(result.cabins) == 19
+        assert "REVIEW_REQUIRED READY_FOR_HUMAN_REVIEW" in result.message
         assert result.recognition_task_id == "large" and result.header == header
         for index, cabin in enumerate(result.cabins, 1):
             assert cabin.cabin_id == index
@@ -152,6 +154,8 @@ def test_real_ros_action_fifo_failure_and_large_xyz(tmp_path):
         assert not empty.data and empty.is_dense and not empty.is_bigendian
         with pytest.raises(ValueError):
             pointcloud2(header, np.array([[0., 0., 1e60]]))
+        with pytest.raises(ValueError, match="XYZ_PRECISION_LOSS"):
+            pointcloud2(header, np.array([[1000000.03, 0., 0.]]))
     finally:
         release.set()
         stopping.set()

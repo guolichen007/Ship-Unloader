@@ -7,6 +7,9 @@ import pytest
 from ship_perception.integration import recognize
 from ship_perception.integration.material import MaterialProfile, segment_material
 from ship_perception.integration.recognize import CabinRecognizer, RecognitionFailure, physical_corners
+from ship_perception.integration.review_geometry import selected_geometry_for_review
+from ship_perception.integration.review_height import reference_heights
+from ship_perception.perception.measurement import RawSpatialIndex
 from ship_perception.r1_static.run import resolve_config
 
 
@@ -77,6 +80,42 @@ def test_material_evidence_distinguishes_planar_floor_occlusion_and_mixed_layers
     check(points + [10, 0, 0], "SURFACE_UNOBSERVED")
     check(np.vstack((points, points - [0, 0, 12])), "MULTIPLE_SURFACES_MATERIAL_UNRESOLVED")
 
+    for xyz, state in ((floor, "INTERIOR_SURFACE_CANDIDATE"),
+                       (np.vstack((points, points - [0, 0, 12])), "INTERIOR_SURFACE_CANDIDATE"),
+                       (points[50::600], "INTERIOR_ROI_UNVERIFIED"),
+                       (points + [10, 0, 0], "NO_VISIBLE_RETURNS")):
+        result, = segment_material(xyz, np.arange(len(xyz)), [POLYGON], config, profile, review=True)
+        assert result.audit["surface_state"] == state
+        assert not result.audit["material_certified"]
+        assert bool(len(result.output_indexes)) == (state != "NO_VISIBLE_RETURNS")
+
+
+def test_review_polygon_hard_rejects_crossed_adopted_geometry():
+    native = dict(boundary_xy=POLYGON.tolist(), corners_xyz=np.c_[POLYGON, np.zeros(4)].tolist())
+    crossed = POLYGON[[0, 2, 1, 3]]
+    layer = dict(adopted_for_review=True, boundary_xy=crossed.tolist(),
+                 corners_xyz=[[x, y, None] for x, y in crossed])
+    with pytest.raises(ValueError, match="NOT_CONVEX"):
+        selected_geometry_for_review(dict(geometry=native, review_geometry=layer))
+
+
+def test_legacy_outlier_cannot_seed_a_flat_display_height():
+    x, y = np.meshgrid(np.arange(-2., 10., 0.2), np.arange(-2., 8., 0.2))
+    xyz = np.column_stack((x.ravel(), y.ravel(), np.full(x.size, -9.5)))
+    config, _ = resolve_config()
+    strict = dict(boundary_xy=POLYGON.tolist(), corner_heights=[
+        dict(z_m=value, z_status="Z_MEASURED", z_source="DIRECT_RIM_TOP", source_point_indexes=[i])
+        for i, value in enumerate([None, 0.3411, -9.3197, -9.8156])
+    ])
+    ids = np.arange(len(xyz))
+    height, audit = reference_heights(xyz, RawSpatialIndex(xyz), ids, POLYGON, [],
+                                      np.array([np.nan, 0.3411, -9.3197, -9.8156]), strict, config)
+    assert audit["z_mode_conflict"] and audit["native_z_spread_m"] == pytest.approx(10.1567)
+    assert "NATIVE_HEIGHT_SPREAD" in audit["conflict_reasons"]
+    np.testing.assert_allclose(height, -9.5)
+    assert all(c["z_role"] == "LOCAL_STRUCTURAL_REFERENCE" and c["raw_ids"]
+               for c in audit["corners"])
+
 
 def write_pcd(path, points):
     header = ("VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\n"
@@ -96,21 +135,27 @@ def test_fixed_pcd_adapter_keeps_native_xy_z_and_explains_failure(tmp_path, monk
                            reference_frame_id="old_map", reference_cabin_count=2, reference_cabins=[],
                            map_header=SimpleNamespace(frame_id="map", stamp=SimpleNamespace(sec=23, nanosec=456)))
     corners = np.column_stack((POLYGON, [2., 2.1, 2.2, 2.3])).tolist()
+    selected = POLYGON + [0.75, 0.]
+    adopted = {
+        "adopted_for_review": True, "boundary_xy": selected.tolist(),
+        "corners_xyz": [[x, y, None] for x, y in selected],
+    }
 
     def pipeline(frame, **options):
         np.testing.assert_array_equal(frame.xyz, points.astype("<f4"))
         assert frame.stamp == "23.000000456"
         assert options["mode"] == "review-first" and options["local_rim_review"]
         return {
+            "input": {"frame_id": "map"},
             "_ownership_indexes": {"v1": np.arange(len(points))},
             "berth_selection": {"active_vessel_id": "v1", "status": "ACTIVE_BERTH_VESSEL"},
             "pipeline_health": {"precision_state": "COMPLETED", "isolated_failures": []},
             "runtime_source_sha256": "runtime", "producer_git_sha": "git", "config_hash": "config",
             "geometry_only": {"selected_opening_cells": [
-                {"vessel_id": "v1", "cell_id": "cell", "strict_rectangle_state": "FEASIBLE",
+                {"vessel_id": "v1", "cell_id": "cell", "strict_rectangle_state": "INFEASIBLE",
                  "identity_state": "SUPPORTED",
                  "geometry": {"corners_xyz": corners, "boundary_xy": POLYGON.tolist()},
-                 "review_geometry": {"adopted_for_review": True, "corners_xyz": []}},
+                 "review_geometry": adopted},
             ]},
         }
 
@@ -123,22 +168,41 @@ def test_fixed_pcd_adapter_keeps_native_xy_z_and_explains_failure(tmp_path, monk
     assert audit["history_reference"] == "IGNORED"
     assert len(audit["input_wire_sha256"]) == 64
     assert audit["cabins"][0]["cabin_id"] == 1
-    np.testing.assert_array_equal(cabin.corners, corners)
+    np.testing.assert_array_equal(cabin.corners[:, :2], selected)
+    assert np.isfinite(cabin.corners).all()
+    assert all(point[2] is None for point in adopted["corners_xyz"])
+    assert audit["control_eligible"] is False
+    assert audit["review_state"] == "READY_FOR_HUMAN_REVIEW"
+    assert audit["cabins"][0]["height"]["corners"][0]["z_quality"] == "DISPLAY_REFERENCE"
+    assert audit["cabins"][0]["material"]["polygon_sha256"] == audit["cabins"][0]["polygon_sha256"]
     assert len(cabin.material_xyz) > 0
     np.testing.assert_array_equal(
         cabin.material_xyz, points.astype("<f4")[audit["_material_indexes"]["cell_1_output"]]
     )
 
     run.material_validation_id = ""
-    with pytest.raises(RecognitionFailure, match="SITE_VALIDATION"):
-        run(goal, lambda *_: None, {})
-    corners[0][2] = None
+    assert len(run(goal, lambda *_: None, {})) == 1
+    adopted["boundary_xy"] = (POLYGON + 40).tolist()
+    adopted["corners_xyz"] = [[x, y, None] for x, y in adopted["boundary_xy"]]
     audit = {}
-    with pytest.raises(RecognitionFailure, match="CORNER_Z") as failure:
+    with pytest.raises(RecognitionFailure, match="REFERENCE_HEIGHT_UNOBSERVED") as failure:
         run(goal, lambda *_: None, audit)
     assert failure.value.code == 5
-    assert audit["cabins"][0]["corner_z_valid"] == [False, True, True, True]
-    assert audit["cabins"][0]["material"]["output_count"] > 0
+    assert audit["cabins"][0]["height"]["z_status"] == "NO_SUPPORTED_REFERENCE_HEIGHT"
+    assert audit["cabins"][0]["material"]["surface_state"] == "NO_VISIBLE_RETURNS"
+
+    original = pipeline
+    def shared_ownership(frame, **options):
+        payload = original(frame, **options)
+        payload["_ownership_indexes"]["v2"] = np.arange(len(points))
+        return payload
+
+    adopted["boundary_xy"] = selected.tolist()
+    adopted["corners_xyz"] = [[x, y, None] for x, y in selected]
+    monkeypatch.setattr(recognize, "run_perception", shared_ownership)
+    with pytest.raises(RecognitionFailure, match="CROSS_VESSEL_RAW_OWNERSHIP"):
+        run(goal, lambda *_: None, {})
+    monkeypatch.setattr(recognize, "run_perception", pipeline)
 
     goal.map_pcd_path = str(Path(tmp_path.name) / path.name)
     with pytest.raises(RecognitionFailure, match="ABSOLUTE_PCD"):

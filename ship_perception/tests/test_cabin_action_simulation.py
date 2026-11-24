@@ -1,6 +1,7 @@
 """Portable simulated backend. The separate Humble test verifies DDS transport."""
 
 import importlib.util
+import json
 import sys
 from time import monotonic, sleep
 from types import ModuleType, SimpleNamespace
@@ -29,6 +30,26 @@ class SimulatedNode:
 
     def destroy_node(self):
         pass
+
+
+class SimulatedReviewConsumer:
+    def __init__(self, active):
+        self.active = active
+        self.current = None
+        self.history = []
+        self.control_eligible = False
+
+    def receive(self, result, audit):
+        identity = (result.recognition_task_id, result.scan_task_id, result.map_id)
+        if (result.success and identity == self.active
+                and audit["wire_success"] and audit["control_eligible"] is False
+                and identity == (audit["recognition_task_id"], audit["scan_task_id"], audit["map_id"])):
+            self.current = identity
+
+    def confirm_cmd202(self, identity):
+        if self.current == self.active == identity:
+            self.history.append(self.current)
+            self.current = None
 
 
 def load_simulated_node(monkeypatch):
@@ -74,7 +95,8 @@ def test_simulated_backend_fifo_22mb_xyz_and_explicit_abort(monkeypatch, tmp_pat
         progress("materials", 19, "Synthetic surface.")
         return [Cabin(corners, xyz)] * 19
 
-    server = node_type(identify, parameter_overrides={"audit_directory": str(tmp_path)})
+    server = node_type(identify, parameter_overrides={"audit_directory": str(tmp_path),
+                                                      "review_contract": "READY_FOR_HUMAN_REVIEW"})
 
     class Handle:
         def __init__(self, task):
@@ -129,5 +151,36 @@ def test_simulated_backend_fifo_22mb_xyz_and_explicit_abort(monkeypatch, tmp_pat
             "missing-z", "scan", "same-pcd",
         )
         assert len(list(tmp_path.glob("*.json"))) == 2
+        assert "REVIEW_REQUIRED READY_FOR_HUMAN_REVIEW" in success.message
+        audit_id = success.message.split("audit_id=")[1]
+        audit = json.loads((tmp_path / (audit_id + ".json")).read_text(encoding="utf-8"))
+        assert audit["audit_id"] == audit_id
+        assert (audit["recognition_task_id"], audit["scan_task_id"], audit["map_id"]) == (
+            success.recognition_task_id, success.scan_task_id, success.map_id,
+        )
+        # Simulate a verified Backend's explicit confirmation flow and stale-result guard.
+        active = ("load", "scan", "same-pcd")
+        backend = SimulatedReviewConsumer(active)
+        backend.receive(success, {**audit, "map_id": "wrong-map"})
+        assert backend.current is None
+        backend.receive(success, audit)
+        assert backend.current == active and not backend.control_eligible and not backend.history
+        backend.confirm_cmd202(("stale", *active[1:]))
+        assert not backend.history
+        backend.confirm_cmd202(active)
+        assert backend.history == [active] and not backend.control_eligible
+        backend.active = ("selected-again", *active[1:])
+        backend.receive(success, audit)
+        assert backend.current is None and backend.history == [active]
+
+        server.review_contract = ""
+        unconfirmed = Handle("unconfirmed")
+        server._enqueue(unconfirmed)
+        deadline = monotonic() + 5
+        while len(received) < 3 and monotonic() < deadline:
+            server._tick()
+            sleep(0.005)
+        handle, blocked = received[-1]
+        assert handle is unconfirmed and handle.aborted and blocked.error_code == 7
     finally:
         server.close()

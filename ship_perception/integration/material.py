@@ -8,6 +8,7 @@ from ship_perception.perception.interior_rim_search import interior_partition, m
 from ship_perception.perception.measurement import RawSpatialIndex
 from ship_perception.perception.opening_interior_support import signed_clearance
 from ship_perception.perception.recovery_normals import row_digest
+from .review_geometry import polygon_sha256
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,7 @@ def _surface_evidence(points, trusted, polygon, config, profile):
     return "CARGO_SURFACE_CANDIDATE", audit
 
 
-def segment_material(xyz, vessel_indexes, polygons, config, profile):
+def segment_material(xyz, vessel_indexes, polygons, config, profile, *, review=False):
     """Return evidence per opening in input order. Indexes address finite-frame rows."""
     vessel_indexes = np.unique(vessel_indexes)
     if not len(vessel_indexes) or vessel_indexes[0] < 0 or vessel_indexes[-1] >= len(xyz):
@@ -96,6 +97,8 @@ def segment_material(xyz, vessel_indexes, polygons, config, profile):
     for polygon, (inside, guarded) in zip(polygons, regions):
         ids = vessel_indexes[guarded[ownership[guarded] == 1]]
         audit = dict(
+            vessel_points=len(vessel_indexes),
+            polygon_sha256=polygon_sha256(polygon),
             crop_count=len(inside),
             rim_excluded_count=len(inside) - len(guarded),
             overlap_excluded_count=len(guarded) - len(ids),
@@ -106,8 +109,9 @@ def segment_material(xyz, vessel_indexes, polygons, config, profile):
         status = "SURFACE_UNOBSERVED"
         if len(ids):
             # Rotate computations to the opening; retain the original XYZ for output.
-            axes = polygon[[1, 3]] - polygon[0]
-            axes /= np.linalg.norm(axes, axis=1)[:, None]
+            first_edge = polygon[1] - polygon[0]
+            first_edge /= np.linalg.norm(first_edge)
+            axes = np.array([first_edge, [-first_edge[1], first_edge[0]]])
             local_polygon = (polygon - polygon[0]) @ axes.T
             points = xyz[ids].astype(float)
             points[:, :2] = (points[:, :2] - polygon[0]) @ axes.T
@@ -136,8 +140,19 @@ def segment_material(xyz, vessel_indexes, polygons, config, profile):
                 voxels = metric_bins(points[trusted] - points[trusted].min(0), profile.voxel_m)
                 _, first = np.unique(voxels, axis=0, return_index=True)
                 output = np.sort(candidate[first])
+        export_state = "MATERIAL_SURFACE_CANDIDATE" if len(output) else "NO_VISIBLE_RETURNS"
+        if review and not len(output) and len(ids):
+            export_state = "INTERIOR_SURFACE_CANDIDATE" if len(candidate) else "INTERIOR_ROI_UNVERIFIED"
+            if not len(candidate):
+                candidate = ids
+            voxels = metric_bins(xyz[candidate] - xyz[candidate].min(0), profile.voxel_m)
+            _, first = np.unique(voxels, axis=0, return_index=True)
+            output = np.sort(candidate[first])
         audit.update(
             status=status,
+            surface_state=export_state,
+            material_certified=False,
+            empty_hold_state="EMPTY_HOLD_UNDETERMINED" if not len(output) else None,
             candidate_count=len(candidate),
             outside_connected_surface_count=len(ids) - len(candidate),
             output_count=len(output),
