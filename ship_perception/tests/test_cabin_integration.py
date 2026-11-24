@@ -7,7 +7,7 @@ import pytest
 from ship_perception.integration import recognize
 from ship_perception.integration.material import MaterialProfile, segment_material
 from ship_perception.integration.recognize import CabinRecognizer, RecognitionFailure, physical_corners
-from ship_perception.integration.review_geometry import selected_geometry_for_review
+from ship_perception.integration.review_geometry import polygon_sha256, selected_geometry_for_review
 from ship_perception.integration.review_height import reference_heights
 from ship_perception.perception.measurement import RawSpatialIndex
 from ship_perception.r1_static.run import resolve_config
@@ -61,6 +61,28 @@ def test_material_is_original_current_vessel_surface_excluding_walls_and_overlap
     assert xyz[first.output_indexes, 2].max() > 4
     assert xyz[second.output_indexes, 2].max() < 0
     assert 0 < len(first.output_indexes) < len(first.candidate_indexes)
+
+
+def test_material_is_invariant_for_all_eight_legal_outline_orders():
+    rng = np.random.default_rng(184)
+    points = cargo()
+    points = points[rng.random(len(points)) > .1]
+    points[:, :2] += rng.uniform(-.012, .012, (len(points), 2))
+    ids = np.arange(len(points))
+    config, _ = resolve_config()
+    profile = MaterialProfile(voxel_m=.16)
+    expected, = segment_material(points, ids, [POLYGON], config, profile, review=True)
+    wire_hashes = set()
+    for winding in (POLYGON, POLYGON[::-1]):
+        for start in range(4):
+            wire = np.roll(winding, start, axis=0)
+            result, = segment_material(points, ids, [wire], config, profile, review=True)
+            np.testing.assert_array_equal(result.candidate_indexes, expected.candidate_indexes)
+            np.testing.assert_array_equal(result.output_indexes, expected.output_indexes)
+            assert result.audit["polygon_sha256"] == polygon_sha256(wire)
+            wire_hashes.add(result.audit["polygon_sha256"])
+            assert result.audit == {**expected.audit, "polygon_sha256": polygon_sha256(wire)}
+    assert len(wire_hashes) == 8
 
 
 def test_material_evidence_distinguishes_planar_floor_occlusion_and_mixed_layers():

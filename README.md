@@ -2,6 +2,8 @@
 
 基于激光雷达 XYZ 点云的船舱开口识别与离线人工复核工具。输入 PCD 或单帧 ROS2 点云，输出开口边界、四角 XYZ、长宽、中文复核图及逐边原始证据。
 
+**CraneBackend 接入** · [R1.2-HF1 ROS 2 接口、安装和联调](docs/CraneBackend_ROS2接口联调.md)
+
 适用于离线二维识别和人工辅助复核。缺测 Z 保留 `null`，歧义及严格矩形未决分别记录；复核结果不具备设备运动控制资格。
 
 ## 安装与运行
@@ -64,7 +66,6 @@ scripts\run_review.bat "D:\pcd\input.pcd" "D:\pcd\output" --mode full
 
 ## 文档与开发
 
-- [CraneBackend ROS 2 Action 联调](docs/CraneBackend_ROS2接口联调.md)
 - [文档索引](docs/README.md)
 - [部署与使用](docs/部署与使用.md)
 - [算法原理](docs/算法原理.md)

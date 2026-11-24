@@ -30,6 +30,20 @@ class MaterialSegment:
     audit: dict
 
 
+def _canonical_computation_outline(outline):
+    """Choose one existing vertex and edge independently of the wire ordering."""
+    start = int(np.lexsort((outline[:, 1], outline[:, 0]))[0])
+    ordered = np.roll(outline, -start, axis=0)
+    # Start along the longer incident side. Coordinates break equal-length ties.
+    def edge_key(point):
+        edge = point - ordered[0]
+        return float(edge @ edge), float(point[0]), float(point[1])
+
+    if edge_key(ordered[3]) > edge_key(ordered[1]):
+        ordered = ordered[[0, 3, 2, 1]]
+    return ordered
+
+
 def _layered_columns(points, config):
     """Find separated height layers with independent Raw support in the same XY cells."""
     step = config["geometry"]["coarse_voxel_m"]
@@ -86,19 +100,21 @@ def segment_material(xyz, vessel_indexes, polygons, config, profile, *, review=F
     spatial = RawSpatialIndex(xyz[vessel_indexes])
     ownership = np.zeros(len(vessel_indexes), dtype=np.uint32)
     regions = []
-    for polygon in polygons:
+    for wire_polygon in polygons:
+        polygon = _canonical_computation_outline(wire_polygon)
         indexes = spatial.query_indexes((*polygon.min(0), *polygon.max(0)))
         clearance = signed_clearance(spatial.xyz[indexes, :2], polygon).min(1)
         inside = indexes[clearance >= 0]
         guarded = indexes[clearance >= profile.rim_margin_m]
         ownership[inside] += 1
-        regions.append((inside, guarded))
+        regions.append((wire_polygon, polygon, inside, guarded))
 
-    for polygon, (inside, guarded) in zip(polygons, regions):
+    for wire_polygon, polygon, inside, guarded in regions:
         ids = vessel_indexes[guarded[ownership[guarded] == 1]]
         audit = dict(
             vessel_points=len(vessel_indexes),
-            polygon_sha256=polygon_sha256(polygon),
+            polygon_sha256=polygon_sha256(wire_polygon),
+            computation_polygon_sha256=polygon_sha256(polygon),
             crop_count=len(inside),
             rim_excluded_count=len(inside) - len(guarded),
             overlap_excluded_count=len(guarded) - len(ids),

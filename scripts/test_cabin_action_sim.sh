@@ -136,4 +136,14 @@ source "$server/install/setup.bash"
 mkdir "$work/tests"
 cp "$repo"/ship_perception/tests/test_cabin_{integration,action_ros,action_simulation}.py "$work/tests/"
 cd "$work"
-python3 -m pytest -p no:cacheprovider -q tests
+python3 -m pytest -p no:cacheprovider -q --junitxml="$work/cabin-action.xml" tests
+python3 - "$work/cabin-action.xml" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+probe = "test_real_ros_action_fifo_failure_and_large_xyz"
+rows = [case for case in ET.parse(sys.argv[1]).iter("testcase") if case.get("name") == probe]
+if len(rows) != 1 or any(rows[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+    raise SystemExit("CABIN_ACTION_DDS_22_8_MB=NOT_EXECUTED_OR_FAILED")
+print("CABIN_ACTION_DDS_22_8_MB=PASS")
+PY
